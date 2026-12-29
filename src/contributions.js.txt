@@ -1,0 +1,228 @@
+(() => {
+  const root = document.getElementById('main');
+  const dialog = document.createElement('dialog');
+  dialog.className = 'gpbr-review-dialog';
+  dialog.setAttribute('aria-labelledby', 'gpbr-dialog-title');
+  document.body.append(dialog);
+
+  const knownWallets = new Map();
+  let current;
+  let activeTrigger;
+  let operation = 0;
+
+  const translate = (pt, en) => document.documentElement.lang === 'en' ? en : pt;
+  const errors = {
+    no_wallet: ['Abra o site num navegador com uma carteira EVM instalada.', 'Open this site in a browser with an installed EVM wallet.'],
+    denied: ['A solicitação foi cancelada na carteira.', 'The wallet request was cancelled.'],
+    invalid_signature: ['A assinatura não corresponde à carteira conectada.', 'The signature does not match the connected wallet.'],
+    invalid_wallet: ['Selecione uma conta EVM válida na carteira.', 'Select a valid EVM account in your wallet.'],
+    challenge_expired: ['A solicitação expirou. Conecte a carteira novamente.', 'The request expired. Reconnect your wallet.'],
+    invalid_profile: ['Preencha um nome e um e-mail válidos.', 'Enter a valid name and email.'],
+    invalid_contribution: ['Envie um comentário, um link ou uma imagem.', 'Add a comment, a link or an image.'],
+    invalid_image: ['Use uma imagem PNG, JPEG ou WebP de até 5 MB.', 'Choose a PNG, JPEG or WebP image up to 5 MB.'],
+    invalid_links: ['Use até cinco links HTTP ou HTTPS, um por linha.', 'Use up to five HTTP or HTTPS links, one per line.'],
+    login_required: ['Sua sessão expirou. Feche e abra o formulário para entrar novamente.', 'Your session expired. Reopen the form to sign in again.'],
+    too_many_contributions: ['Limite de dez contribuições por hora. Tente mais tarde.', 'The hourly limit is ten contributions. Try again later.'],
+    too_large: ['O anexo é grande demais. O limite é 5 MB.', 'The attachment exceeds the 5 MB limit.'],
+  };
+
+  addEventListener('eip6963:announceProvider', event => {
+    const detail = event.detail;
+    if (detail?.info?.uuid && typeof detail.provider?.request === 'function') knownWallets.set(detail.info.uuid, detail);
+  });
+  dispatchEvent(new Event('eip6963:requestProvider'));
+
+  async function request(path, body) {
+    const opts = body === undefined ? {} : {
+      method: 'POST',
+      body: body instanceof FormData ? body : JSON.stringify(body),
+      headers: body instanceof FormData ? {} : { 'Content-Type': 'application/json' },
+    };
+    const response = await fetch(path, opts);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error);
+    return data;
+  }
+
+  function status(message, error = false) {
+    const element = dialog.querySelector('[role="status"]');
+    element.textContent = message;
+    element.dataset.error = String(error);
+  }
+
+  function showError(error) {
+    const code = error?.code === 4001 ? 'denied' : error?.message;
+    const words = errors[code] ?? ['Não foi possível concluir. Tente novamente.', 'Unable to finish. Please try again.'];
+    status(translate(...words), true);
+  }
+
+  function shell(title, content) {
+    dialog.innerHTML = `
+      <div class="gpbr-dialog-top">
+        <h2 id="gpbr-dialog-title">${title}</h2>
+        <button type="button" class="gpbr-dialog-action secondary" data-close>${translate('Fechar', 'Close')}</button>
+      </div>
+      <p class="gpbr-dialog-location"></p>
+      ${content}
+      <p class="gpbr-dialog-status" role="status"></p>`;
+    dialog.querySelector('.gpbr-dialog-location').textContent = current.label;
+    dialog.querySelector('[data-close]').onclick = () => dialog.close();
+  }
+
+  function run(button, action) {
+    const generation = operation;
+    return async event => {
+      event.preventDefault();
+      if (button.disabled) return;
+      button.disabled = true;
+      status('');
+      const isCurrent = () => dialog.open && generation === operation;
+      try {
+        await action(isCurrent);
+      } catch (error) {
+        if (isCurrent()) showError(error);
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
+
+  function signInForm() {
+    const wallets = [...knownWallets.values()];
+    shell(translate('Entrar para contribuir', 'Sign in to contribute'), `
+      <p>${translate('Conecte sua carteira EVM e assine a mensagem de acesso.', 'Connect your EVM wallet and sign the sign-in message.')}</p>
+      <p class="gpbr-dialog-note">${translate('A assinatura comprova o controle da conta e não envia uma transação.', 'Signing proves account control and does not submit a transaction.')}</p>
+      <form>
+        ${wallets.length > 1 ? `<label>${translate('Carteira', 'Wallet')}<select name="wallet"></select></label>` : ''}
+        <button class="gpbr-dialog-action">${translate('Conectar carteira', 'Connect wallet')}</button>
+      </form>`);
+    const form = dialog.querySelector('form');
+    if (wallets.length > 1) {
+      wallets.forEach((wallet, index) => form.elements.wallet.add(new Option(String(wallet.info.name).slice(0, 80), String(index))));
+    }
+    form.onsubmit = run(form.querySelector('button'), async isCurrent => {
+      const provider = wallets[Number(form.elements.wallet?.value ?? 0)]?.provider ?? window.ethereum;
+      if (!provider) throw new Error('no_wallet');
+      const accounts = await provider.request({ method: 'eth_requestAccounts' });
+      const wallet = accounts?.[0];
+      if (!wallet) throw new Error('invalid_wallet');
+      if (!isCurrent()) return;
+      const { message, nonce } = await request('/api/challenge', { wallet });
+      const hex = Array.from(new TextEncoder().encode(message), code => code.toString(16).padStart(2, '0')).join('');
+      const signature = await provider.request({ method: 'personal_sign', params: ['0x' + hex, wallet] });
+      if (!isCurrent()) return;
+      await request('/api/verify', { nonce, signature });
+      if (!isCurrent()) return;
+      renderSession(await request('/api/me'), isCurrent);
+    });
+  }
+
+  function profileForm(user) {
+    shell(translate('Complete seu perfil', 'Complete your profile'), `
+      <p class="gpbr-wallet"></p>
+      <p class="gpbr-dialog-note">${translate('Usamos estes dados para identificar sua conta e contatar você sobre a contribuição, se necessário. O perfil não é exibido no Observador.', 'We use these details to identify your account and contact you about your contribution if necessary. Your profile is not displayed in the Observer.')}</p>
+      <form>
+        <label>${translate('Nome', 'Name')}<input name="name" autocomplete="name" maxlength="100" required></label>
+        <label>E-mail<input name="email" type="email" autocomplete="email" maxlength="254" required></label>
+        <button class="gpbr-dialog-action">${translate('Salvar perfil', 'Save profile')}</button>
+      </form>`);
+    dialog.querySelector('.gpbr-wallet').textContent = user.wallet;
+    const form = dialog.querySelector('form');
+    form.onsubmit = run(form.querySelector('button'), async isCurrent => {
+      const profile = await request('/api/profile', { name: form.elements.name.value, email: form.elements.email.value });
+      if (isCurrent()) contributionForm({ ...user, profile });
+    });
+  }
+
+  function contributionForm(user) {
+    shell(translate('Contribuir com esta seção', 'Contribute to this section'), `
+      <p class="gpbr-person"></p>
+      <form>
+        <label>${translate('Comentário', 'Comment')}<textarea name="body" rows="4" maxlength="4000"></textarea></label>
+        <label>${translate('Links de evidência · até 5, um por linha', 'Evidence links · up to 5, one per line')}<textarea name="links" rows="2" maxlength="10250"></textarea></label>
+        <label>${translate('Imagem · PNG, JPEG ou WebP, até 5 MB', 'Image · PNG, JPEG or WebP, up to 5 MB')}<input name="image" type="file" accept="image/png,image/jpeg,image/webp"></label>
+        <p class="gpbr-dialog-note">${translate('A contribuição fica com a curadoria e pode ser analisada com assistência de IA.', 'The review team receives your contribution and may use AI to assist with its review.')}</p>
+        <button class="gpbr-dialog-action">${translate('Enviar para revisão', 'Submit for review')}</button>
+        <button type="button" class="gpbr-dialog-action secondary" data-logout>${translate('Sair', 'Sign out')}</button>
+      </form>`);
+    dialog.querySelector('.gpbr-person').textContent = user.profile.name + ' · ' + user.wallet.slice(0, 8) + '…' + user.wallet.slice(-4);
+    const form = dialog.querySelector('form');
+    form.onsubmit = run(form.querySelector('button'), async isCurrent => {
+      const payload = new FormData(form);
+      payload.set('page', current.page);
+      payload.set('section', current.section);
+      const receipt = await request('/api/contributions', payload);
+      if (!isCurrent()) return;
+      shell(translate('Contribuição recebida', 'Contribution received'), '');
+      status(translate('Em análise · protocolo ', 'In review · reference ') + receipt.id);
+    });
+    const logout = form.querySelector('[data-logout]');
+    logout.onclick = run(logout, async isCurrent => {
+      await request('/api/logout', {});
+      if (isCurrent()) signInForm();
+    });
+  }
+
+  function renderSession(user, isCurrent) {
+    if (!isCurrent()) return;
+    if (!user.wallet) signInForm();
+    else if (!user.profile) profileForm(user);
+    else contributionForm(user);
+  }
+
+  async function openContribution(button, target, page, section) {
+    const heading = target.querySelector('h1, h2, h3, summary');
+    current = { page, section, label: heading?.textContent.trim().slice(0, 180) || document.title };
+    activeTrigger = button;
+    const generation = ++operation;
+    shell(translate('Contribuir', 'Contribute'), '');
+    dialog.showModal();
+    status(translate('Carregando…', 'Loading…'));
+    const isCurrent = () => dialog.open && generation === operation;
+    try {
+      renderSession(await request('/api/me'), isCurrent);
+    } catch (error) {
+      if (isCurrent()) showError(error);
+    }
+  }
+
+  dialog.addEventListener('close', () => {
+    operation++;
+    if (activeTrigger?.isConnected) activeTrigger.focus();
+  });
+
+  function placeButtons() {
+    const page = window.view || 'home';
+    for (const target of document.querySelectorAll('[data-contribution]')) {
+      if (target.querySelector(':scope > .gpbr-contribute')) continue;
+      const section = target.dataset.contribution;
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'gpbr-contribute';
+      button.textContent = translate('Contribuir', 'Contribute');
+      const heading = target.querySelector('h1, h2, h3, summary');
+      if (heading) button.setAttribute('aria-label', button.textContent + ' — ' + heading.textContent.trim().slice(0, 120));
+      button.onclick = () => openContribution(button, target, page, section);
+      target.append(button);
+    }
+  }
+
+  function focusAnchor() {
+    const [, anchor] = location.hash.slice(1).split('/');
+    const section = anchor === 'public-evidence' ? 'page' : anchor;
+    if (!section) return;
+    const target = [...document.querySelectorAll('[data-contribution]')].find(item => item.dataset.contribution === section);
+    if (!target) return;
+    for (let parent = target.parentElement; parent && parent !== root; parent = parent.parentElement) {
+      if (parent.tagName === 'DETAILS') parent.open = true;
+    }
+    if (target.tagName === 'DETAILS') target.open = true;
+    target.scrollIntoView({ block: 'center' });
+  }
+
+  new MutationObserver(placeButtons).observe(root, { childList: true, subtree: true });
+  addEventListener('hashchange', focusAnchor);
+  placeButtons();
+  focusAnchor();
+})();
+
